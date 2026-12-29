@@ -129,6 +129,35 @@ function extractMarketSides(market) {
   ];
 }
 
+function extractGammaEventId(market) {
+  if (Array.isArray(market?.events) && market.events[0]?.id != null) {
+    return String(market.events[0].id);
+  }
+  if (market?.event_id != null) {
+    return String(market.event_id);
+  }
+  return '';
+}
+
+function normalizeOutcomeSide(rawSide, symbol) {
+  const normalized = String(rawSide ?? '').trim().toUpperCase();
+  if (normalized === 'YES' || normalized === 'NO') return normalized;
+  const sym = String(symbol ?? '').toUpperCase();
+  if (sym.endsWith('_YES.POLYMARKET')) return 'YES';
+  if (sym.endsWith('_NO.POLYMARKET')) return 'NO';
+  return null;
+}
+
+function hasOppositeHeldOutcome(candidate, heldEventSides) {
+  if (!candidate?.eventId || !(heldEventSides instanceof Map)) return false;
+  const heldSides = heldEventSides.get(String(candidate.eventId));
+  if (!heldSides || heldSides.size === 0) return false;
+  const candSide = normalizeOutcomeSide(candidate.outcome_side ?? candidate.side, candidate.symbol);
+  if (!candSide) return false;
+  const oppositeSide = candSide === 'YES' ? 'NO' : 'YES';
+  return heldSides.has(oppositeSide);
+}
+
 function pickCandidates(markets, instrumentsBySymbol, config, nowMs) {
   const maxEndMs = nowMs + config.maxEndDays * DAY_MS;
   const rawCandidates = [];
@@ -156,13 +185,9 @@ function pickCandidates(markets, instrumentsBySymbol, config, nowMs) {
     const inst = instrumentsBySymbol.get(symbol);
     if (!inst) continue;
 
-    const gammaEventId =
-      Array.isArray(market.events) && market.events[0]?.id != null
-        ? String(market.events[0].id)
-        : market.event_id != null
-          ? String(market.event_id)
-          : '';
+    const gammaEventId = extractGammaEventId(market);
     const eventId = String(inst.event_id || gammaEventId || slug);
+    const outcomeSide = normalizeOutcomeSide(inst.outcome_side ?? chosen.side, symbol);
     const minQtyRaw = Number(inst.min_qty ?? inst.minQty ?? 5);
     const minQty = Number.isFinite(minQtyRaw) && minQtyRaw > 0 ? minQtyRaw : 5;
 
@@ -170,6 +195,7 @@ function pickCandidates(markets, instrumentsBySymbol, config, nowMs) {
       symbol,
       slug,
       side: chosen.side,
+      outcome_side: outcomeSide,
       tokenId: chosen.tokenId,
       bid: chosen.bid,
       ask: chosen.ask,
@@ -199,6 +225,7 @@ function pickCandidates(markets, instrumentsBySymbol, config, nowMs) {
 function decideEntry(candidate, ctx) {
   if (!candidate || !ctx) return null;
   if (ctx.heldSymbols.has(candidate.symbol)) return null;
+  if (hasOppositeHeldOutcome(candidate, ctx.heldEventSides)) return null;
   if ((ctx.dailyAttempts ?? 0) >= MAX_DAILY_ATTEMPTS) return null;
   if (!Number.isFinite(ctx.equity) || ctx.equity <= 0) return null;
 
@@ -245,20 +272,29 @@ function decideExit(position, askPrice, stopLossPrice) {
   };
 }
 
+function normalizeStats(raw) {
+  const cycles = Number.isInteger(raw?.cycles) && raw.cycles >= 0 ? raw.cycles : 0;
+  const ordersAccepted = Number.isInteger(raw?.ordersAccepted) && raw.ordersAccepted >= 0 ? raw.ordersAccepted : 0;
+  const orderRefused = Number.isInteger(raw?.orderRefused) && raw.orderRefused >= 0 ? raw.orderRefused : 0;
+  const lastAt = typeof raw?.lastAt === 'string' && raw.lastAt.length > 0 ? raw.lastAt : null;
+  return { cycles, ordersAccepted, orderRefused, lastAt };
+}
+
 function loadState(statePath) {
   const defaultSeq = Math.floor(Date.now() / 1000);
   if (!fs.existsSync(statePath)) {
-    return { seq: defaultSeq, attempts: {} };
+    return { seq: defaultSeq, attempts: {}, stats: normalizeStats(null) };
   }
   try {
     const raw = fs.readFileSync(statePath, 'utf8');
     const parsed = JSON.parse(raw);
     const seq = Number.isInteger(parsed?.seq) && parsed.seq > 0 ? parsed.seq : defaultSeq;
     const attempts = parsed?.attempts && typeof parsed.attempts === 'object' ? parsed.attempts : {};
-    return { seq, attempts };
+    const stats = normalizeStats(parsed?.stats);
+    return { seq, attempts, stats };
   } catch (err) {
     console.error(`[${new Date().toISOString()}] warn failed to read state (${err.message}), reinitializing`);
-    return { seq: defaultSeq, attempts: {} };
+    return { seq: defaultSeq, attempts: {}, stats: normalizeStats(null) };
   }
 }
 
@@ -386,10 +422,11 @@ function buildQuoteMap(markets, knownSymbols) {
     if (!market?.slug) continue;
     const sides = extractMarketSides(market);
     if (!sides) continue;
+    const gammaEventId = extractGammaEventId(market) || market.slug;
     for (const s of sides) {
       const symbol = contractSymbol(market.slug, s.side, s.tokenId);
       if (knownSymbols.has(symbol)) {
-        quoteBySymbol.set(symbol, { bid: s.bid, ask: s.ask, side: s.side });
+        quoteBySymbol.set(symbol, { bid: s.bid, ask: s.ask, side: s.side, eventId: gammaEventId });
       }
     }
   }
@@ -452,6 +489,7 @@ async function submitOrder(config, payload) {
 }
 
 async function step(config, state) {
+  state.stats = normalizeStats(state.stats);
   const todayUtc = new Date().toISOString().slice(0, 10);
   state.attempts = pruneOldAttempts(state.attempts, todayUtc);
 
@@ -493,20 +531,33 @@ async function step(config, state) {
     });
     if (outcome.accepted) {
       ordersPlaced += 1;
+      state.stats.ordersAccepted += 1;
       closedSymbols.add(pos.symbol);
     } else {
       hadOrderFailure = true;
+      if (outcome.refused) {
+        state.stats.orderRefused += 1;
+      }
     }
   }
 
   let exposure = 0;
   const heldSymbols = new Set();
+  const heldEventSides = new Map();
   for (const pos of positions) {
     const qty = Number(pos.qty);
     if (!Number.isFinite(qty) || qty <= 0) continue;
     heldSymbols.add(pos.symbol);
+    const inst = allPolymarketBySymbol.get(pos.symbol);
+    const quote = quoteBySymbol.get(pos.symbol);
+    const eventId = String(pos.event_id || inst?.event_id || quote?.eventId || '');
+    const outcomeSide = normalizeOutcomeSide(pos.outcome_side ?? inst?.outcome_side ?? quote?.side, pos.symbol);
+    if (eventId && outcomeSide) {
+      if (!heldEventSides.has(eventId)) heldEventSides.set(eventId, new Set());
+      heldEventSides.get(eventId).add(outcomeSide);
+    }
     if (closedSymbols.has(pos.symbol)) continue;
-    const markAsk = quoteBySymbol.get(pos.symbol)?.ask ?? FALLBACK_MARK_PRICE;
+    const markAsk = quote?.ask ?? FALLBACK_MARK_PRICE;
     exposure += qty * markAsk;
   }
 
@@ -515,12 +566,14 @@ async function step(config, state) {
 
   for (const cand of candidates) {
     if (newPlaced >= config.maxNewPerCycle) break;
+    if (hasOppositeHeldOutcome(cand, heldEventSides)) continue;
 
     const dailyAttempts = state.attempts[todayUtc]?.[cand.symbol] ?? 0;
     const entry = decideEntry(cand, {
       equity,
       currentExposure: exposure,
       heldSymbols,
+      heldEventSides,
       dailyAttempts,
       maxExposureFrac: config.maxExposureFrac,
       perPositionFrac: config.perPositionFrac,
@@ -544,15 +597,24 @@ async function step(config, state) {
     if (outcome.accepted) {
       ordersPlaced += 1;
       newPlaced += 1;
+      state.stats.ordersAccepted += 1;
       exposure += Number(entry.notional);
       heldSymbols.add(entry.symbol);
+      const candSide = normalizeOutcomeSide(cand.outcome_side ?? cand.side, cand.symbol);
+      if (cand.eventId && candSide) {
+        if (!heldEventSides.has(cand.eventId)) heldEventSides.set(cand.eventId, new Set());
+        heldEventSides.get(cand.eventId).add(candSide);
+      }
     } else {
       hadOrderFailure = true;
+      if (outcome.refused) {
+        state.stats.orderRefused += 1;
+      }
     }
   }
 
   console.log(
-    `[${new Date().toISOString()}] cycle equity=${equity.toFixed(2)} exposure=${exposure.toFixed(2)} positions=${positions.length} orders_placed=${ordersPlaced} note=ok`
+    `[${new Date().toISOString()}] cycle equity=${equity.toFixed(2)} exposure=${exposure.toFixed(2)} positions=${positions.length} orders_placed=${ordersPlaced} note=ok candidates=${candidates.length} new=${newPlaced}`
   );
 
   return { ok: !(hadOrderFailure && ordersPlaced === 0) };
@@ -570,6 +632,9 @@ async function main() {
   let consecutiveFailures = 0;
 
   while (true) {
+    state.stats = normalizeStats(state.stats);
+    state.stats.cycles += 1;
+    state.stats.lastAt = new Date().toISOString();
     try {
       const result = await step(config, state);
       if (result.ok) {
@@ -581,7 +646,10 @@ async function main() {
       consecutiveFailures += 1;
       const nowIso = new Date().toISOString();
       console.error(`[${nowIso}] error ${err?.message || err}`);
-      console.log(`[${nowIso}] cycle equity=na exposure=na positions=0 orders_placed=0 note=err`);
+      console.log(`[${nowIso}] cycle equity=na exposure=na positions=0 orders_placed=0 note=err candidates=0 new=0`);
+    } finally {
+      state.stats.lastAt = new Date().toISOString();
+      saveStateAtomic(config.statePath, state);
     }
 
     if (config.once) break;

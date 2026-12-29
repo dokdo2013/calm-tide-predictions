@@ -25,6 +25,7 @@ Automated binary prediction market trading bot for `predicted.gg` (`make.fun` `p
 
 - Run continuous loop: `CT_API_KEY=... RACE_COMMIT8=... npm start`
 - Run single cycle: `ONCE=1 CT_API_KEY=... RACE_COMMIT8=... node bot.mjs`
+- Cycle log & state: logs `cycle equity=... exposure=... positions=... orders_placed=... note=ok|err candidates=N new=N`, atomically persists `stats` (`cycles`, `ordersAccepted`, `orderRefused`, `lastAt`) to `STATE_PATH`, and blocks opposite `outcome_side` entries within the same `event_id` (all runtime env vars listed below; no new env vars added).
 - Sandbox entrypoint: `node main.ts` (copies `PREDICTED.json` from `MAKEFUN_BOT_DIR` to `MAKEFUN_OUTPUT_DIR`)
 
 ## Environment Variables
