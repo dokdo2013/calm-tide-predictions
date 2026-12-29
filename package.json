@@ -1,0 +1,8 @@
+{
+  "name": "calm-tide-predictions",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "node bot.mjs"
+  }
+}
